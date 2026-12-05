@@ -2,8 +2,9 @@
 """Достаёт текст из видео по ссылке: Instagram Reels, YouTube (и Shorts), TikTok.
 
 1. YouTube: сначала готовые субтитры (быстро, без затрат).
-2. Иначе: скачивает только звук и переводит речь в текст через Groq Whisper
-   (бесплатный ключ: console.groq.com). Компьютер почти не нагружается.
+2. Иначе: скачивает только звук и распознаёт речь прямо на компьютере
+   через whisper.cpp (бесплатно, без ключей; на Mac использует видеочип).
+   По желанию можно распознавать через Groq (TRANSCRIBER=groq в .env).
 
 Используется ботом (bot.py), но можно и из командной строки:
   python extract_text.py https://www.instagram.com/reel/XXXX/
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,9 @@ GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODEL = "whisper-large-v3"
 GROQ_MAX_BYTES = 24 * 1024 * 1024  # лимит Groq 25 МБ
 CHUNK_SECONDS = 20 * 60
+MODELS_DIR = ROOT / "models"
+LOCAL_MODEL = "ggml-large-v3-turbo-q5_0.bin"  # ~550 МБ, хорошо понимает русский
+MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
 
 
 def load_env(path: Path = ROOT / ".env") -> None:
@@ -108,7 +113,46 @@ def _groq_file(path: Path, key: str, language: str | None) -> str:
     return r.text.strip()
 
 
+def _whisper_bin() -> str:
+    for name in ("whisper-cli", "whisper-cpp", "main"):
+        found = shutil.which(name)
+        if found:
+            return found
+    raise RuntimeError("Не установлен whisper.cpp. Выполни в Терминале: brew install whisper-cpp")
+
+
+def _local_model() -> Path:
+    name = os.environ.get("WHISPER_MODEL") or LOCAL_MODEL
+    path = MODELS_DIR / name
+    if path.exists():
+        return path
+    MODELS_DIR.mkdir(exist_ok=True)
+    print(f"Скачиваю модель распознавания {name} (один раз, ~0.5–1.5 ГБ)…", file=sys.stderr)
+    tmp = path.with_suffix(".part")
+    with requests.get(MODEL_URL + name, stream=True, timeout=60) as r:
+        r.raise_for_status()
+        with tmp.open("wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+    tmp.rename(path)
+    return path
+
+
+def transcribe_local(audio: Path, language: str | None = None) -> str:
+    wav = audio.with_suffix(".wav")
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(audio),
+                    "-ar", "16000", "-ac", "1", str(wav)], check=True)
+    out = audio.with_name("out")
+    subprocess.run([_whisper_bin(), "-m", str(_local_model()), "-f", str(wav),
+                    "-l", language or "auto", "-np", "-otxt", "-of", str(out)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    text = out.with_suffix(".txt").read_text(encoding="utf-8", errors="replace")
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def transcribe(audio: Path, language: str | None = None) -> str:
+    if (os.environ.get("TRANSCRIBER") or "local").lower() != "groq":
+        return transcribe_local(audio, language)
     key = os.environ.get("GROQ_API_KEY")
     if not key:
         raise RuntimeError("Нет GROQ_API_KEY в файле .env")
@@ -152,7 +196,8 @@ def extract(url: str, force_audio: bool = False) -> Result:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
             audio = next(Path(tmp).glob("audio.mp3"))
-            got = (transcribe(audio, os.environ.get("LANGUAGE") or None), "Groq Whisper")
+            engine = "Groq" if (os.environ.get("TRANSCRIBER") or "").lower() == "groq" else "MacBook (whisper.cpp)"
+            got = (transcribe(audio, os.environ.get("LANGUAGE") or None), f"распознано: {engine}")
 
     text, source = got
     return Result(
