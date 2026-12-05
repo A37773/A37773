@@ -62,7 +62,7 @@ def _notion_headers():
             "Content-Type": "application/json"}
 
 
-def save_to_notion(res: Result) -> str | None:
+def save_to_notion(res: Result, comment: str = "") -> str | None:
     """Создаёт страницу в базе. Сам находит поле-заголовок и поле-ссылку."""
     global _notion_schema
     if not (NOTION_TOKEN and NOTION_DB):
@@ -72,13 +72,21 @@ def save_to_notion(res: Result) -> str | None:
                          headers=_notion_headers(), timeout=30)
         r.raise_for_status()
         _notion_schema = r.json()["properties"]
-    props, url_done = {}, False
+    props, url_done, comment_done = {}, False, False
+    status_name = os.environ.get("NOTION_STATUS", "Ждёт разбора")
     for name, p in _notion_schema.items():
-        if p["type"] == "title":
+        t = p["type"]
+        if t == "title":
             props[name] = {"title": [{"text": {"content": res.title[:200]}}]}
-        elif p["type"] == "url" and not url_done:
+        elif t == "url" and not url_done:
             props[name] = {"url": res.url}
             url_done = True
+        elif t == "rich_text" and comment and not comment_done and "коммент" in name.lower():
+            props[name] = {"rich_text": [{"text": {"content": comment[:1900]}}]}
+            comment_done = True
+        elif t == "select" and name.lower() == "статус":
+            if any(o["name"] == status_name for o in p["select"]["options"]):
+                props[name] = {"select": {"name": status_name}}
 
     def para(text: str):
         return {"object": "block", "type": "paragraph",
@@ -88,7 +96,12 @@ def save_to_notion(res: Result) -> str | None:
         return [text[i:i + n] for i in range(0, len(text), n)] or [""]
 
     meta = f"🔗 {res.url}\n👤 {res.author or '—'} · ⏱ {res.duration or '?'} сек · {res.source}"
-    blocks = [para(meta),
+    blocks = [para(meta)]
+    if comment:
+        blocks.append({"object": "block", "type": "callout",
+                       "callout": {"icon": {"emoji": "💬"},
+                                   "rich_text": [{"text": {"content": "Задача: " + comment[:1900]}}]}})
+    blocks += [
               {"object": "block", "type": "heading_2",
                "heading_2": {"rich_text": [{"text": {"content": "Текст из видео"}}]}}]
     blocks += [para(c) for c in chunks(res.text or "(речь не найдена)")]
@@ -125,6 +138,7 @@ def handle(msg: dict):
         return  # чужим молчим
 
     urls = [u.rstrip(").,") for u in URL_RE.findall(text) if any(h in u for h in VIDEO_HOSTS)]
+    comment = re.sub(r"\s+", " ", URL_RE.sub(" ", text)).strip()
     if not urls:
         send(chat_id, "Кинь ссылку на Reels, YouTube или TikTok. Можно несколько в одном сообщении.")
         return
@@ -136,10 +150,12 @@ def handle(msg: dict):
             res = extract(url)
             notion_url = None
             try:
-                notion_url = save_to_notion(res)
+                notion_url = save_to_notion(res, comment)
             except Exception as e:  # noqa: BLE001
                 print("Notion:", e, file=sys.stderr)
             head = f"{prefix}🎬 {res.title}\n👤 {res.author or '—'} · {res.source}"
+            if comment:
+                head += f"\n💬 {comment[:300]}"
             if notion_url:
                 head += "\n📒 Сохранено в Notion"
             body = res.text or "(речи в видео не найдено)"

@@ -34,3 +34,18 @@
 ```bash
 python extract_text.py https://www.instagram.com/reel/XXXX/
 ```
+
+## Работа в фоне (Mac)
+
+```bash
+cd ~/video-text-bot && ./install-autostart.command     # включить: бот работает без окна и стартует сам
+cd ~/video-text-bot && ./uninstall-autostart.command   # выключить
+tail -20 ~/video-text-bot/bot.log                      # посмотреть, что делает бот
+```
+Повторный запуск `install-autostart.command` перезапускает бота и обновляет yt-dlp (если Instagram перестал скачиваться).
+
+## Комментарий к ссылке
+
+Пиши задачу в том же сообщении, что и ссылку:
+`https://www.instagram.com/reel/XXX/ сделать так же, только про Дубай`
+Комментарий попадёт в Notion в поле «Мой комментарий», статус будет «Ждёт разбора».

@@ -5,3 +5,4 @@ cookies.txt
 *.zip
 .venv/
 models/
+bot.log
