@@ -1,41 +1,59 @@
 #!/usr/bin/env python3
 """Достаёт текст из видео по ссылке: Instagram Reels, YouTube (и Shorts), TikTok.
 
-Как работает:
-  1. YouTube: сначала берёт готовые субтитры (ручные, потом автоматические) — быстро и бесплатно.
-  2. Если субтитров нет (или это Instagram/TikTok): скачивает только звук
-     и распознаёт речь локально через Whisper (faster-whisper).
-  3. Сохраняет результат в папку transcripts/ в виде .md: название, автор,
-     ссылка, подпись к посту и сам текст.
+1. YouTube: сначала готовые субтитры (быстро, без затрат).
+2. Иначе: скачивает только звук и переводит речь в текст через Groq Whisper
+   (бесплатный ключ: console.groq.com). Компьютер почти не нагружается.
 
-Примеры:
+Используется ботом (bot.py), но можно и из командной строки:
   python extract_text.py https://www.instagram.com/reel/XXXX/
-  python extract_text.py https://youtu.be/XXXX https://www.youtube.com/shorts/YYYY
-  python extract_text.py -f links.txt              # по одной ссылке на строку
-  python extract_text.py URL --cookies-from-browser chrome   # если Instagram просит вход
-  python extract_text.py URL --whisper                       # всегда распознавать звук
 """
 from __future__ import annotations
 
-import argparse
+import os
 import re
+import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
-try:
-    import yt_dlp
-except ImportError:
-    sys.exit("Не установлен yt-dlp. Выполни: pip install -r requirements.txt")
+import requests
+import yt_dlp
 
+ROOT = Path(__file__).resolve().parent
 SUB_LANGS = ["ru", "en", "uk", "kk", "uz"]
-OUT_DIR = Path(__file__).resolve().parent / "transcripts"
+GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_MODEL = "whisper-large-v3"
+GROQ_MAX_BYTES = 24 * 1024 * 1024  # лимит Groq 25 МБ
+CHUNK_SECONDS = 20 * 60
+
+
+def load_env(path: Path = ROOT / ".env") -> None:
+    """Простейшая загрузка .env без лишних библиотек."""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+@dataclass
+class Result:
+    url: str
+    title: str
+    author: str
+    caption: str
+    duration: int | None
+    text: str
+    source: str
 
 
 # ---------- субтитры ----------
 
 def vtt_to_text(vtt: str) -> str:
-    """Чистый текст из VTT/SRT; убирает таймкоды, теги и повторы автосубтитров."""
     lines: list[str] = []
     for raw in vtt.splitlines():
         line = raw.strip()
@@ -46,18 +64,12 @@ def vtt_to_text(vtt: str) -> str:
         line = re.sub(r"\s+", " ", line).strip()
         if line and (not lines or lines[-1] != line):
             lines.append(line)
-    # автосубтитры YouTube повторяют строки "лесенкой" — склеиваем без дублей
-    text = " ".join(lines)
-    return re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\s+", " ", " ".join(lines)).strip()
 
 
-def pick_sub(subs: dict, langs: list[str]) -> tuple[str, str] | None:
-    """Вернёт (язык, url) лучшей дорожки субтитров."""
-    if not subs:
-        return None
-    keys = list(subs)
+def _pick_sub(subs: dict, langs: list[str]) -> tuple[str, str] | None:
     for lang in langs:
-        for k in keys:
+        for k in subs or {}:
             if k == lang or k.startswith(lang + "-"):
                 for fmt in subs[k]:
                     if fmt.get("ext") in ("vtt", "srt"):
@@ -65,128 +77,99 @@ def pick_sub(subs: dict, langs: list[str]) -> tuple[str, str] | None:
     return None
 
 
-def fetch_subtitles(info: dict, ydl: "yt_dlp.YoutubeDL") -> tuple[str, str] | None:
-    # язык оригинала первым, если известен
+def _fetch_subtitles(info: dict, ydl) -> tuple[str, str] | None:
     langs = SUB_LANGS[:]
     orig = (info.get("language") or "").split("-")[0]
     if orig:
         langs.insert(0, orig)
-    for source, label in ((info.get("subtitles"), "субтитры автора"),
-                          (info.get("automatic_captions"), "автосубтитры YouTube")):
-        picked = pick_sub(source or {}, langs)
+    for subs, label in ((info.get("subtitles"), "субтитры автора"),
+                        (info.get("automatic_captions"), "автосубтитры YouTube")):
+        picked = _pick_sub(subs, langs)
         if picked:
             lang, url = picked
-            data = ydl.urlopen(url).read().decode("utf-8", "replace")
-            text = vtt_to_text(data)
+            text = vtt_to_text(ydl.urlopen(url).read().decode("utf-8", "replace"))
             if text:
                 return text, f"{label} ({lang})"
     return None
 
 
-# ---------- распознавание речи ----------
+# ---------- Groq ----------
 
-_model = None
-
-
-def transcribe(audio_path: Path, model_size: str, language: str | None) -> tuple[str, str]:
-    global _model
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError:
-        sys.exit("Не установлен faster-whisper. Выполни: pip install -r requirements.txt")
-    if _model is None:
-        print(f"  загружаю модель Whisper «{model_size}» (первый раз скачивается)…", file=sys.stderr)
-        _model = WhisperModel(model_size, device="auto", compute_type="auto")
-    segments, info = _model.transcribe(str(audio_path), language=language, vad_filter=True)
-    text = " ".join(s.text.strip() for s in segments)
-    return re.sub(r"\s+", " ", text).strip(), f"Whisper {model_size} (язык: {info.language})"
+def _groq_file(path: Path, key: str, language: str | None) -> str:
+    data = {"model": GROQ_MODEL, "response_format": "text"}
+    if language:
+        data["language"] = language
+    with path.open("rb") as f:
+        r = requests.post(GROQ_URL, headers={"Authorization": f"Bearer {key}"},
+                          data=data, files={"file": (path.name, f)}, timeout=300)
+    if r.status_code == 429:
+        raise RuntimeError("Groq: превышен бесплатный лимит, попробуй через несколько минут")
+    r.raise_for_status()
+    return r.text.strip()
 
 
-# ---------- основной поток ----------
+def transcribe(audio: Path, language: str | None = None) -> str:
+    key = os.environ.get("GROQ_API_KEY")
+    if not key:
+        raise RuntimeError("Нет GROQ_API_KEY в файле .env")
+    if audio.stat().st_size <= GROQ_MAX_BYTES:
+        return _groq_file(audio, key, language)
+    # длинное видео — режем на куски по 20 минут
+    parts_dir = audio.parent / "parts"
+    parts_dir.mkdir()
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(audio), "-f", "segment",
+                    "-segment_time", str(CHUNK_SECONDS), "-c", "copy",
+                    str(parts_dir / "p%03d.mp3")], check=True)
+    return " ".join(_groq_file(p, key, language) for p in sorted(parts_dir.glob("p*.mp3")))
 
-def process(url: str, args) -> tuple[Path, str]:
-    base_opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
-    if args.cookies_from_browser:
-        base_opts["cookiesfrombrowser"] = (args.cookies_from_browser,)
-    if args.cookies:
-        base_opts["cookiefile"] = args.cookies
 
-    with yt_dlp.YoutubeDL(base_opts) as ydl:
+# ---------- главное ----------
+
+def _ydl_opts() -> dict:
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
+    if os.environ.get("COOKIES_FROM_BROWSER"):
+        opts["cookiesfrombrowser"] = (os.environ["COOKIES_FROM_BROWSER"],)
+    cookie_file = ROOT / "cookies.txt"
+    if cookie_file.exists():
+        opts["cookiefile"] = str(cookie_file)
+    return opts
+
+
+def extract(url: str, force_audio: bool = False) -> Result:
+    base = _ydl_opts()
+    with yt_dlp.YoutubeDL(base) as ydl:
         info = ydl.extract_info(url, download=False)
-        result = None if args.whisper else fetch_subtitles(info, ydl)
+        got = None if force_audio else _fetch_subtitles(info, ydl)
 
-    if result is None:
+    if got is None:
         with tempfile.TemporaryDirectory() as tmp:
-            opts = dict(base_opts,
-                        format="bestaudio/best",
+            # моно 32 кбит/с: ~14 МБ на час — экономно и хватает для речи
+            opts = dict(base, format="bestaudio/best",
                         outtmpl=str(Path(tmp) / "audio.%(ext)s"),
                         postprocessors=[{"key": "FFmpegExtractAudio",
-                                         "preferredcodec": "mp3",
-                                         "preferredquality": "64"}])
-            print("  субтитров нет — скачиваю звук и распознаю…", file=sys.stderr)
+                                         "preferredcodec": "mp3", "preferredquality": "32"}],
+                        postprocessor_args={"extractaudio": ["-ac", "1"]})
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
-            audio = next(Path(tmp).glob("audio.*"))
-            result = transcribe(audio, args.model, args.language)
+            audio = next(Path(tmp).glob("audio.mp3"))
+            got = (transcribe(audio, os.environ.get("LANGUAGE") or None), "Groq Whisper")
 
-    text, source = result
-    title = info.get("title") or info.get("id")
-    author = info.get("uploader") or info.get("channel") or ""
-    caption = (info.get("description") or "").strip()
-    duration = info.get("duration")
-
-    OUT_DIR.mkdir(exist_ok=True)
-    slug = re.sub(r"[^\w-]+", "_", f"{info.get('extractor_key', 'video')}_{info.get('id')}")[:80]
-    out = OUT_DIR / f"{slug}.md"
-    parts = [f"# {title}", "",
-             f"- Ссылка: {url}",
-             f"- Автор: {author}" if author else None,
-             f"- Длительность: {int(duration)} сек" if duration else None,
-             f"- Источник текста: {source}", "",
-             "## Текст из видео", "", text or "_(речь не найдена)_", ""]
-    if caption:
-        parts += ["## Подпись / описание", "", caption, ""]
-    out.write_text("\n".join(p for p in parts if p is not None), encoding="utf-8")
-    return out, text
-
-
-def main() -> None:
-    p = argparse.ArgumentParser(description="Текст из Instagram Reels / YouTube по ссылке")
-    p.add_argument("urls", nargs="*", help="ссылки на видео")
-    p.add_argument("-f", "--file", help="файл со ссылками, по одной на строку")
-    p.add_argument("--whisper", action="store_true", help="не брать субтитры, всегда распознавать звук")
-    p.add_argument("--model", default="small",
-                   help="модель Whisper: tiny / base / small / medium / large-v3 (по умолчанию small)")
-    p.add_argument("--language", default=None, help="язык речи, напр. ru (по умолчанию — авто)")
-    p.add_argument("--cookies-from-browser", help="взять вход из браузера: chrome / firefox / safari / edge")
-    p.add_argument("--cookies", help="файл cookies.txt (формат Netscape)")
-    p.add_argument("-q", "--quiet", action="store_true", help="не печатать текст в консоль")
-    args = p.parse_args()
-
-    urls = list(args.urls)
-    if args.file:
-        urls += [l.strip() for l in Path(args.file).read_text().splitlines()
-                 if l.strip() and not l.startswith("#")]
-    if not urls:
-        p.print_help()
-        sys.exit(1)
-
-    failed = 0
-    for url in urls:
-        print(f"→ {url}", file=sys.stderr)
-        try:
-            out, text = process(url, args)
-            print(f"  ✓ сохранено: {out}", file=sys.stderr)
-            if not args.quiet:
-                print(f"\n{text}\n")
-        except Exception as e:  # noqa: BLE001 — одна ссылка не должна ронять весь список
-            failed += 1
-            msg = str(e)
-            if "login" in msg.lower() or "rate-limit" in msg.lower():
-                msg += "\n  Подсказка: добавь --cookies-from-browser chrome (нужен вход в Instagram в этом браузере)"
-            print(f"  ✗ ошибка: {msg}", file=sys.stderr)
-    sys.exit(1 if failed else 0)
+    text, source = got
+    return Result(
+        url=url,
+        title=(info.get("title") or info.get("id") or "Видео")[:200],
+        author=info.get("uploader") or info.get("channel") or "",
+        caption=(info.get("description") or "").strip(),
+        duration=int(info["duration"]) if info.get("duration") else None,
+        text=text,
+        source=source,
+    )
 
 
 if __name__ == "__main__":
-    main()
+    load_env()
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    for u in sys.argv[1:]:
+        res = extract(u)
+        print(f"# {res.title}\n{res.author} · {res.source}\n\n{res.text}\n")

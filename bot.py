@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Telegram-бот: кидаешь ссылку на Reels / YouTube / TikTok и получаешь текст из видео.
+
+Если в .env указаны NOTION_TOKEN и NOTION_DATABASE_ID, текст ещё и сохраняется в Notion,
+чтобы Claude в проекте SMM мог взять его оттуда.
+
+Запуск:  python bot.py
+"""
+from __future__ import annotations
+
+import io
+import os
+import re
+import sys
+import time
+import traceback
+
+import requests
+
+from extract_text import Result, extract, load_env
+
+load_env()
+
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+ALLOWED = {x.strip() for x in os.environ.get("ALLOWED_USER_IDS", "").split(",") if x.strip()}
+NOTION_TOKEN = os.environ.get("NOTION_TOKEN", "")
+NOTION_DB = os.environ.get("NOTION_DATABASE_ID", "")
+API = f"https://api.telegram.org/bot{TOKEN}"
+URL_RE = re.compile(r"https?://\S+")
+VIDEO_HOSTS = ("instagram.com", "youtube.com", "youtu.be", "tiktok.com")
+MSG_LIMIT = 3800
+
+
+# ---------- Telegram ----------
+
+def tg(method: str, **params):
+    r = requests.post(f"{API}/{method}", data=params, timeout=60)
+    return r.json()
+
+
+def send(chat_id, text: str, reply_to=None):
+    return tg("sendMessage", chat_id=chat_id, text=text, reply_to_message_id=reply_to or "",
+              disable_web_page_preview="true")
+
+
+def send_file(chat_id, name: str, content: str, caption: str, reply_to=None):
+    requests.post(f"{API}/sendDocument",
+                  data={"chat_id": chat_id, "caption": caption[:1000],
+                        "reply_to_message_id": reply_to or ""},
+                  files={"document": (name, io.BytesIO(content.encode("utf-8")))},
+                  timeout=60)
+
+
+# ---------- Notion ----------
+
+_notion_schema: dict | None = None
+
+
+def _notion_headers():
+    return {"Authorization": f"Bearer {NOTION_TOKEN}", "Notion-Version": "2022-06-28",
+            "Content-Type": "application/json"}
+
+
+def save_to_notion(res: Result) -> str | None:
+    """Создаёт страницу в базе. Сам находит поле-заголовок и поле-ссылку."""
+    global _notion_schema
+    if not (NOTION_TOKEN and NOTION_DB):
+        return None
+    if _notion_schema is None:
+        r = requests.get(f"https://api.notion.com/v1/databases/{NOTION_DB}",
+                         headers=_notion_headers(), timeout=30)
+        r.raise_for_status()
+        _notion_schema = r.json()["properties"]
+    props, url_done = {}, False
+    for name, p in _notion_schema.items():
+        if p["type"] == "title":
+            props[name] = {"title": [{"text": {"content": res.title[:200]}}]}
+        elif p["type"] == "url" and not url_done:
+            props[name] = {"url": res.url}
+            url_done = True
+
+    def para(text: str):
+        return {"object": "block", "type": "paragraph",
+                "paragraph": {"rich_text": [{"text": {"content": text}}]}}
+
+    def chunks(text: str, n: int = 1900):
+        return [text[i:i + n] for i in range(0, len(text), n)] or [""]
+
+    meta = f"🔗 {res.url}\n👤 {res.author or '—'} · ⏱ {res.duration or '?'} сек · {res.source}"
+    blocks = [para(meta),
+              {"object": "block", "type": "heading_2",
+               "heading_2": {"rich_text": [{"text": {"content": "Текст из видео"}}]}}]
+    blocks += [para(c) for c in chunks(res.text or "(речь не найдена)")]
+    if res.caption:
+        blocks.append({"object": "block", "type": "heading_2",
+                       "heading_2": {"rich_text": [{"text": {"content": "Подпись к посту"}}]}})
+        blocks += [para(c) for c in chunks(res.caption)]
+
+    r = requests.post("https://api.notion.com/v1/pages", headers=_notion_headers(), timeout=30,
+                      json={"parent": {"database_id": NOTION_DB}, "properties": props,
+                            "children": blocks[:100]})
+    r.raise_for_status()
+    page = r.json()
+    rest = blocks[100:]
+    while rest:  # Notion принимает не больше 100 блоков за раз
+        requests.patch(f"https://api.notion.com/v1/blocks/{page['id']}/children",
+                       headers=_notion_headers(), json={"children": rest[:100]}, timeout=30)
+        rest = rest[100:]
+    return page.get("url")
+
+
+# ---------- обработка ----------
+
+def handle(msg: dict):
+    chat_id = msg["chat"]["id"]
+    user_id = str(msg.get("from", {}).get("id"))
+    text = msg.get("text") or msg.get("caption") or ""
+
+    if not ALLOWED:
+        send(chat_id, f"Твой ID: {user_id}\nВпиши его в .env в ALLOWED_USER_IDS и перезапусти бота.")
+        return
+    if user_id not in ALLOWED:
+        return  # чужим молчим
+
+    urls = [u.rstrip(").,") for u in URL_RE.findall(text) if any(h in u for h in VIDEO_HOSTS)]
+    if not urls:
+        send(chat_id, "Кинь ссылку на Reels, YouTube или TikTok. Можно несколько в одном сообщении.")
+        return
+
+    for i, url in enumerate(urls, 1):
+        prefix = f"[{i}/{len(urls)}] " if len(urls) > 1 else ""
+        tg("sendChatAction", chat_id=chat_id, action="typing")
+        try:
+            res = extract(url)
+            notion_url = None
+            try:
+                notion_url = save_to_notion(res)
+            except Exception as e:  # noqa: BLE001
+                print("Notion:", e, file=sys.stderr)
+            head = f"{prefix}🎬 {res.title}\n👤 {res.author or '—'} · {res.source}"
+            if notion_url:
+                head += "\n📒 Сохранено в Notion"
+            body = res.text or "(речи в видео не найдено)"
+            if len(head) + len(body) + 2 <= MSG_LIMIT:
+                send(chat_id, f"{head}\n\n{body}", msg["message_id"])
+            else:
+                full = f"{res.title}\n{url}\n\n{body}\n\n--- Подпись ---\n{res.caption}"
+                send_file(chat_id, f"{res.title[:40]}.txt", full, head, msg["message_id"])
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            err = str(e)
+            hint = ""
+            if "instagram" in url and any(w in err.lower() for w in ("login", "rate", "cookie", "private")):
+                hint = "\n\nInstagram просит вход: проверь COOKIES_FROM_BROWSER в .env (см. README)."
+            send(chat_id, f"{prefix}❌ Не получилось: {url}\n{err[:500]}{hint}", msg["message_id"])
+
+
+def main():
+    if not TOKEN:
+        sys.exit("Нет TELEGRAM_BOT_TOKEN в файле .env")
+    me = tg("getMe")
+    if not me.get("ok"):
+        sys.exit(f"Telegram не принял токен: {me}")
+    print(f"Бот @{me['result']['username']} запущен. Ctrl+C — остановить.")
+    offset = 0
+    while True:
+        try:
+            r = requests.get(f"{API}/getUpdates",
+                             params={"timeout": 50, "offset": offset}, timeout=70).json()
+            for upd in r.get("result", []):
+                offset = upd["update_id"] + 1
+                if "message" in upd:
+                    handle(upd["message"])
+        except KeyboardInterrupt:
+            break
+        except Exception:  # noqa: BLE001 — сеть пропала и т.п.: ждём и продолжаем
+            traceback.print_exc()
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()
