@@ -11,7 +11,7 @@ if [ ! -d .venv ]; then
 fi
 .venv/bin/pip install -q -U yt-dlp
 
-pkill -f "$DIR/.venv/bin/python.*bot.py" 2>/dev/null   # остановить бот, запущенный вручную
+pkill -f "venv/bin/python.*bot\.py" 2>/dev/null; sleep 1   # остановить бот, запущенный вручную
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
