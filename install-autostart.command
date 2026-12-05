@@ -33,8 +33,17 @@ cat > "$PLIST" <<PL
 </dict></plist>
 PL
 
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
-launchctl bootstrap "gui/$(id -u)" "$PLIST" || exit 1
+DOMAIN="gui/$(id -u)"
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
+for i in $(seq 1 15); do   # ждём, пока macOS отпустит старый бот
+  launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break
+  sleep 1
+done
+for i in 1 2 3; do
+  launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null && break
+  [ "$i" = 3 ] && { echo "❌ macOS не запустила бота. Перезагрузи Mac — бот стартует сам."; exit 1; }
+  sleep 3
+done
 sleep 3
 echo "✅ Бот работает в фоне и будет сам запускаться при включении Mac."
 echo "   Терминал можно закрыть. Журнал работы: $DIR/bot.log"
