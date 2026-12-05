@@ -33,22 +33,23 @@ MSG_LIMIT = 3800
 
 # ---------- Telegram ----------
 
-def tg(method: str, **params):
-    r = requests.post(f"{API}/{method}", data=params, timeout=60)
-    return r.json()
+def tg(method: str, files=None, **params):
+    params = {k: v for k, v in params.items() if v not in (None, "")}
+    r = requests.post(f"{API}/{method}", data=params, files=files, timeout=60)
+    data = r.json()
+    if not data.get("ok") and method != "getUpdates":
+        print(f"Telegram {method}: {data.get('description')}", file=sys.stderr)
+    return data
 
 
 def send(chat_id, text: str, reply_to=None):
-    return tg("sendMessage", chat_id=chat_id, text=text, reply_to_message_id=reply_to or "",
+    return tg("sendMessage", chat_id=chat_id, text=text, reply_to_message_id=reply_to,
               disable_web_page_preview="true")
 
 
 def send_file(chat_id, name: str, content: str, caption: str, reply_to=None):
-    requests.post(f"{API}/sendDocument",
-                  data={"chat_id": chat_id, "caption": caption[:1000],
-                        "reply_to_message_id": reply_to or ""},
-                  files={"document": (name, io.BytesIO(content.encode("utf-8")))},
-                  timeout=60)
+    return tg("sendDocument", chat_id=chat_id, caption=caption[:1000], reply_to_message_id=reply_to,
+              files={"document": (name, io.BytesIO(content.encode("utf-8")))})
 
 
 # ---------- Notion ----------
@@ -112,6 +113,7 @@ def save_to_notion(res: Result) -> str | None:
 # ---------- обработка ----------
 
 def handle(msg: dict):
+    print(f"Сообщение от {msg.get('from', {}).get('id')}: {(msg.get('text') or '')[:80]}")
     chat_id = msg["chat"]["id"]
     user_id = str(msg.get("from", {}).get("id"))
     text = msg.get("text") or msg.get("caption") or ""
