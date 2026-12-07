@@ -170,13 +170,65 @@ def transcribe(audio: Path, language: str | None = None) -> str:
 # ---------- главное ----------
 
 def _ydl_opts() -> dict:
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "noprogress": True}
     if os.environ.get("COOKIES_FROM_BROWSER"):
         opts["cookiesfrombrowser"] = (os.environ["COOKIES_FROM_BROWSER"],)
     cookie_file = ROOT / "cookies.txt"
     if cookie_file.exists():
         opts["cookiefile"] = str(cookie_file)
     return opts
+
+
+def video_dir() -> Path:
+    """Папка для скачанных видео: VIDEO_DIR из .env или ~/Movies/Референсы видео."""
+    return Path(os.path.expanduser(os.environ.get("VIDEO_DIR") or "~/Movies/Референсы видео"))
+
+
+def download_video(url: str) -> Path:
+    """Скачивает само видео (mp4, лучшее качество) в папку референсов. Возвращает путь к файлу."""
+    target = video_dir()
+    fallback = Path.home() / "Movies" / "Референсы видео"
+    for folder in (target, fallback):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            probe = folder / ".write_test"
+            probe.write_text("ok")
+            probe.unlink()
+            break
+        except OSError:
+            print(f"Нет доступа к папке {folder}, пробую запасную", file=sys.stderr)
+    else:
+        raise RuntimeError("Не удалось создать папку для видео")
+    opts = dict(_ydl_opts(),
+                format="bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+                merge_output_format="mp4",
+                outtmpl=str(folder / "%(uploader|video).40B - %(title).60B [%(id)s].%(ext)s"),
+                restrictfilenames=False, windowsfilenames=True)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    files = [d.get("filepath") for d in info.get("requested_downloads") or [] if d.get("filepath")]
+    if not files:
+        raise RuntimeError("Видео не скачалось")
+    return Path(files[0])
+
+
+def fetch_meta(url: str) -> Result:
+    """Только название/автор/подпись, без расшифровки (для режима «только видео»)."""
+    with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
+        info = ydl.extract_info(url, download=False)
+    return _result(url, info, "", "")
+
+
+def _result(url: str, info: dict, text: str, source: str) -> Result:
+    return Result(
+        url=url,
+        title=(info.get("title") or info.get("id") or "Видео")[:200],
+        author=info.get("uploader") or info.get("channel") or "",
+        caption=(info.get("description") or "").strip(),
+        duration=int(info["duration"]) if info.get("duration") else None,
+        text=text,
+        source=source,
+    )
 
 
 def extract(url: str, force_audio: bool = False) -> Result:
@@ -200,15 +252,7 @@ def extract(url: str, force_audio: bool = False) -> Result:
             got = (transcribe(audio, os.environ.get("LANGUAGE") or None), f"распознано: {engine}")
 
     text, source = got
-    return Result(
-        url=url,
-        title=(info.get("title") or info.get("id") or "Видео")[:200],
-        author=info.get("uploader") or info.get("channel") or "",
-        caption=(info.get("description") or "").strip(),
-        duration=int(info["duration"]) if info.get("duration") else None,
-        text=text,
-        source=source,
-    )
+    return _result(url, info, text, source)
 
 
 if __name__ == "__main__":

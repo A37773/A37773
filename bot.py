@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Telegram-бот: кидаешь ссылку на Reels / YouTube / TikTok и получаешь текст из видео.
+"""Telegram-бот: кидаешь ссылку на Reels / YouTube / TikTok и получаешь текст из видео
+и/или само видео (слово «скачай» в сообщении).
 
 Если в .env указаны NOTION_TOKEN и NOTION_DATABASE_ID, текст ещё и сохраняется в Notion,
 чтобы Claude в проекте SMM мог взять его оттуда.
@@ -17,7 +18,7 @@ import traceback
 
 import requests
 
-from extract_text import Result, extract, load_env
+from extract_text import Result, download_video, extract, fetch_meta, load_env
 
 load_env()
 
@@ -27,7 +28,24 @@ NOTION_TOKEN = os.environ.get("NOTION_TOKEN", "")
 NOTION_DB = os.environ.get("NOTION_DATABASE_ID", "")
 API = f"https://api.telegram.org/bot{TOKEN}"
 URL_RE = re.compile(r"https?://\S+")
-VIDEO_HOSTS = ("instagram.com", "youtube.com", "youtu.be", "tiktok.com")
+MODE_KIND = {"text": "Тема", "video": "Стиль", "both": "Тема + стиль"}
+HELP = ("Кинь ссылку (Instagram, YouTube, Shorts, TikTok и др.). Можно несколько в одном сообщении.\n\n"
+        "Режимы:\n"
+        "• просто ссылка или ссылка + задача → текст в Notion\n"
+        "• «скачай» → только видео в папку (нравится стиль/монтаж)\n"
+        "• «скачай + текст» (или «всё») → и видео, и текст\n\n"
+        "Пример: https://www.instagram.com/reel/XXX/ скачай + текст, хук классный")
+
+
+def detect_mode(comment: str) -> str:
+    """text — только текст; video — только видео; both — видео и текст."""
+    c = comment.lower()
+    wants_video = bool(re.search(r"скача|загрузи|download|^видео\b|^🎬|^📥", c))
+    wants_all = bool(re.search(r"\bвс[её]\b|\bоба\b|\bи то и (то|другое)\b", c))
+    wants_text = "текст" in c
+    if wants_all or (wants_video and wants_text):
+        return "both"
+    return "video" if wants_video else "text"
 MSG_LIMIT = 3800
 
 
@@ -62,7 +80,8 @@ def _notion_headers():
             "Content-Type": "application/json"}
 
 
-def save_to_notion(res: Result, comment: str = "") -> str | None:
+def save_to_notion(res: Result, comment: str = "", mode: str = "text",
+                   video_path=None) -> str | None:
     """Создаёт страницу в базе. Сам находит поле-заголовок и поле-ссылку."""
     global _notion_schema
     if not (NOTION_TOKEN and NOTION_DB):
@@ -87,6 +106,10 @@ def save_to_notion(res: Result, comment: str = "") -> str | None:
         elif t == "select" and name.lower() == "статус":
             if any(o["name"] == status_name for o in p["select"]["options"]):
                 props[name] = {"select": {"name": status_name}}
+        elif t == "select" and name.lower() == "тип":
+            kind = MODE_KIND.get(mode)
+            if any(o["name"] == kind for o in p["select"]["options"]):
+                props[name] = {"select": {"name": kind}}
 
     def para(text: str):
         return {"object": "block", "type": "paragraph",
@@ -95,16 +118,20 @@ def save_to_notion(res: Result, comment: str = "") -> str | None:
     def chunks(text: str, n: int = 1900):
         return [text[i:i + n] for i in range(0, len(text), n)] or [""]
 
-    meta = f"🔗 {res.url}\n👤 {res.author or '—'} · ⏱ {res.duration or '?'} сек · {res.source}"
+    meta = f"🔗 {res.url}\n👤 {res.author or '—'} · ⏱ {res.duration or '?'} сек"
+    if res.source:
+        meta += f" · {res.source}"
+    if video_path:
+        meta += f"\n📁 Видео на маке: {video_path}"
     blocks = [para(meta)]
     if comment:
         blocks.append({"object": "block", "type": "callout",
                        "callout": {"icon": {"emoji": "💬"},
                                    "rich_text": [{"text": {"content": "Задача: " + comment[:1900]}}]}})
-    blocks += [
-              {"object": "block", "type": "heading_2",
-               "heading_2": {"rich_text": [{"text": {"content": "Текст из видео"}}]}}]
-    blocks += [para(c) for c in chunks(res.text or "(речь не найдена)")]
+    if mode != "video":
+        blocks.append({"object": "block", "type": "heading_2",
+                       "heading_2": {"rich_text": [{"text": {"content": "Текст из видео"}}]}})
+        blocks += [para(c) for c in chunks(res.text or "(речь не найдена)")]
     if res.caption:
         blocks.append({"object": "block", "type": "heading_2",
                        "heading_2": {"rich_text": [{"text": {"content": "Подпись к посту"}}]}})
@@ -137,27 +164,40 @@ def handle(msg: dict):
     if user_id not in ALLOWED:
         return  # чужим молчим
 
-    urls = [u.rstrip(").,") for u in URL_RE.findall(text) if any(h in u for h in VIDEO_HOSTS)]
+    urls = [u.rstrip(").,") for u in URL_RE.findall(text)]
     comment = re.sub(r"\s+", " ", URL_RE.sub(" ", text)).strip()
     if not urls:
-        send(chat_id, "Кинь ссылку на Reels, YouTube или TikTok. Можно несколько в одном сообщении.")
+        send(chat_id, HELP)
         return
+    mode = detect_mode(comment)
 
     for i, url in enumerate(urls, 1):
         prefix = f"[{i}/{len(urls)}] " if len(urls) > 1 else ""
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
-            res = extract(url)
+            video_path = None
+            if mode in ("video", "both"):
+                tg("sendChatAction", chat_id=chat_id, action="upload_video")
+                video_path = download_video(url)
+            res = extract(url) if mode in ("text", "both") else fetch_meta(url)
             notion_url = None
             try:
-                notion_url = save_to_notion(res, comment)
+                notion_url = save_to_notion(res, comment, mode, video_path)
             except Exception as e:  # noqa: BLE001
                 print("Notion:", e, file=sys.stderr)
-            head = f"{prefix}🎬 {res.title}\n👤 {res.author or '—'} · {res.source}"
+            head = f"{prefix}🎬 {res.title}\n👤 {res.author or '—'}"
+            if res.source:
+                head += f" · {res.source}"
             if comment:
                 head += f"\n💬 {comment[:300]}"
+            if video_path:
+                size = video_path.stat().st_size / 1_048_576
+                head += f"\n📥 Видео скачано ({size:.0f} МБ):\n{video_path}"
             if notion_url:
                 head += "\n📒 Сохранено в Notion"
+            if mode == "video":
+                send(chat_id, head, msg["message_id"])
+                continue
             body = res.text or "(речи в видео не найдено)"
             if len(head) + len(body) + 2 <= MSG_LIMIT:
                 send(chat_id, f"{head}\n\n{body}", msg["message_id"])
