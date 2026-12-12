@@ -184,32 +184,47 @@ def video_dir() -> Path:
     return Path(os.path.expanduser(os.environ.get("VIDEO_DIR") or "~/Movies/Референсы видео"))
 
 
-def download_video(url: str) -> Path:
-    """Скачивает само видео (mp4, лучшее качество) в папку референсов. Возвращает путь к файлу."""
-    target = video_dir()
-    fallback = Path.home() / "Movies" / "Референсы видео"
-    for folder in (target, fallback):
+def _writable(*folders: Path) -> Path:
+    for folder in folders:
         try:
             folder.mkdir(parents=True, exist_ok=True)
             probe = folder / ".write_test"
             probe.write_text("ok")
             probe.unlink()
-            break
+            return folder
         except OSError:
             print(f"Нет доступа к папке {folder}, пробую запасную", file=sys.stderr)
-    else:
-        raise RuntimeError("Не удалось создать папку для видео")
+    raise RuntimeError("Не удалось создать папку для сохранения")
+
+
+def _download(url: str, folder: Path, **extra) -> Path:
     opts = dict(_ydl_opts(),
-                format="bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
-                merge_output_format="mp4",
                 outtmpl=str(folder / "%(uploader|video).40B - %(title).60B [%(id)s].%(ext)s"),
-                restrictfilenames=False, windowsfilenames=True)
+                windowsfilenames=True, **extra)
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
     files = [d.get("filepath") for d in info.get("requested_downloads") or [] if d.get("filepath")]
     if not files:
-        raise RuntimeError("Видео не скачалось")
+        raise RuntimeError("Файл не скачался")
     return Path(files[0])
+
+
+def download_video(url: str) -> Path:
+    """Скачивает само видео (mp4, лучшее качество) в папку референсов. Возвращает путь к файлу."""
+    folder = _writable(video_dir(), Path.home() / "Movies" / "Референсы видео")
+    return _download(url, folder,
+                     format="bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+                     merge_output_format="mp4")
+
+
+def download_audio(url: str) -> Path:
+    """Скачивает только звук (mp3, 192 кбит/с) в подпапку «Звук» папки референсов."""
+    folder = _writable(video_dir() / "Звук", Path.home() / "Movies" / "Референсы видео" / "Звук")
+    path = _download(url, folder, format="bestaudio/best",
+                     postprocessors=[{"key": "FFmpegExtractAudio",
+                                      "preferredcodec": "mp3", "preferredquality": "192"}])
+    mp3 = path.with_suffix(".mp3")
+    return mp3 if mp3.exists() else path
 
 
 def fetch_meta(url: str) -> Result:

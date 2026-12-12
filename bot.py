@@ -18,7 +18,7 @@ import traceback
 
 import requests
 
-from extract_text import Result, download_video, extract, fetch_meta, load_env
+from extract_text import Result, download_audio, download_video, extract, fetch_meta, load_env
 
 load_env()
 
@@ -28,21 +28,26 @@ NOTION_TOKEN = os.environ.get("NOTION_TOKEN", "")
 NOTION_DB = os.environ.get("NOTION_DATABASE_ID", "")
 API = f"https://api.telegram.org/bot{TOKEN}"
 URL_RE = re.compile(r"https?://\S+")
-MODE_KIND = {"text": "Тема", "video": "Стиль", "both": "Тема + стиль"}
+MODE_KIND = {"text": "Тема", "video": "Стиль", "both": "Тема + стиль", "audio_text": "Тема"}
 HELP = ("Кинь ссылку (Instagram, YouTube, Shorts, TikTok и др.). Можно несколько в одном сообщении.\n\n"
         "Режимы:\n"
         "• просто ссылка или ссылка + задача → текст в Notion\n"
         "• «скачай» → только видео в папку (нравится стиль/монтаж)\n"
-        "• «скачай + текст» (или «всё») → и видео, и текст\n\n"
+        "• «скачай + текст» (или «всё») → и видео, и текст\n"
+        "• «звук» / «голос» / «музыка» → только звук (mp3) в папку\n"
+        "• «звук + текст» → звук и текст\n\n"
         "Пример: https://www.instagram.com/reel/XXX/ скачай + текст, хук классный")
 
 
 def detect_mode(comment: str) -> str:
-    """text — только текст; video — только видео; both — видео и текст."""
+    """text, video, both (видео+текст), audio (только звук), audio_text (звук+текст)."""
     c = comment.lower()
+    wants_audio = bool(re.search(r"звук|голос|аудио|музык|mp3|трек", c)) and "видео" not in c
     wants_video = bool(re.search(r"скача|загрузи|download|^видео\b|^🎬|^📥", c))
     wants_all = bool(re.search(r"\bвс[её]\b|\bоба\b|\bи то и (то|другое)\b", c))
     wants_text = "текст" in c
+    if wants_audio:
+        return "audio_text" if (wants_text or wants_all) else "audio"
     if wants_all or (wants_video and wants_text):
         return "both"
     return "video" if wants_video else "text"
@@ -122,13 +127,14 @@ def save_to_notion(res: Result, comment: str = "", mode: str = "text",
     if res.source:
         meta += f" · {res.source}"
     if video_path:
-        meta += f"\n📁 Видео на маке: {video_path}"
+        what = "Звук" if mode.startswith("audio") else "Видео"
+        meta += f"\n📁 {what} на маке: {video_path}"
     blocks = [para(meta)]
     if comment:
         blocks.append({"object": "block", "type": "callout",
                        "callout": {"icon": {"emoji": "💬"},
                                    "rich_text": [{"text": {"content": "Задача: " + comment[:1900]}}]}})
-    if mode != "video":
+    if mode not in ("video", "audio"):
         blocks.append({"object": "block", "type": "heading_2",
                        "heading_2": {"rich_text": [{"text": {"content": "Текст из видео"}}]}})
         blocks += [para(c) for c in chunks(res.text or "(речь не найдена)")]
@@ -179,7 +185,11 @@ def handle(msg: dict):
             if mode in ("video", "both"):
                 tg("sendChatAction", chat_id=chat_id, action="upload_video")
                 video_path = download_video(url)
-            res = extract(url) if mode in ("text", "both") else fetch_meta(url)
+            elif mode in ("audio", "audio_text"):
+                tg("sendChatAction", chat_id=chat_id, action="upload_voice")
+                video_path = download_audio(url)
+            with_text = mode in ("text", "both", "audio_text")
+            res = extract(url) if with_text else fetch_meta(url)
             notion_url = None
             try:
                 notion_url = save_to_notion(res, comment, mode, video_path)
@@ -192,10 +202,11 @@ def handle(msg: dict):
                 head += f"\n💬 {comment[:300]}"
             if video_path:
                 size = video_path.stat().st_size / 1_048_576
-                head += f"\n📥 Видео скачано ({size:.0f} МБ):\n{video_path}"
+                what = "Звук" if mode.startswith("audio") else "Видео"
+                head += f"\n📥 {what} скачано ({size:.0f} МБ):\n{video_path}"
             if notion_url:
                 head += "\n📒 Сохранено в Notion"
-            if mode == "video":
+            if not with_text:
                 send(chat_id, head, msg["message_id"])
                 continue
             body = res.text or "(речи в видео не найдено)"
