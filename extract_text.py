@@ -212,9 +212,42 @@ def _download(url: str, folder: Path, **extra) -> Path:
 def download_video(url: str) -> Path:
     """Скачивает само видео (mp4, лучшее качество) в папку референсов. Возвращает путь к файлу."""
     folder = _writable(video_dir(), Path.home() / "Movies" / "Референсы видео")
-    return _download(url, folder,
-                     format="bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+    path = _download(url, folder,
+                     # сначала H.264 + AAC — открывается в QuickTime, на iPhone и в любой монтажке
+                     format="bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]"
+                            "/bv*[vcodec^=avc1]+ba/bv*+ba/b",
                      merge_output_format="mp4")
+    return ensure_quicktime(path)
+
+
+def _codecs(path: Path) -> tuple[str, str]:
+    def probe(stream: str) -> str:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", stream,
+                            "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(path)],
+                           capture_output=True, text=True)
+        return r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
+    return probe("v:0"), probe("a:0")
+
+
+def ensure_quicktime(path: Path) -> Path:
+    """Если видео в VP9/AV1 (QuickTime показывает только звук) — перекодирует в H.264 + AAC."""
+    vcodec, acodec = _codecs(path)
+    if vcodec in ("h264", "hevc", "") and acodec in ("aac", "mp3", "alac", ""):
+        return path
+    out = path.with_name(path.stem + ".h264.mp4")
+    audio = ["-c:a", "copy"] if acodec in ("aac", "mp3", "alac") else ["-c:a", "aac", "-b:a", "192k"]
+    encoders = (["-c:v", "h264_videotoolbox", "-b:v", "12M"],          # видеочип Mac — быстро
+                ["-c:v", "libx264", "-crf", "18", "-preset", "veryfast"])  # запасной вариант
+    for enc in encoders:
+        r = subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(path), *enc,
+                            "-pix_fmt", "yuv420p", *audio, "-movflags", "+faststart", str(out)])
+        if r.returncode == 0 and out.exists() and out.stat().st_size > 0:
+            path.unlink(missing_ok=True)
+            final = path.with_suffix(".mp4")
+            out.rename(final)
+            return final
+    print(f"Не удалось перекодировать {path.name}, оставляю как есть", file=sys.stderr)
+    return path
 
 
 def download_audio(url: str) -> Path:
