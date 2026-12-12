@@ -9,8 +9,11 @@
 """
 from __future__ import annotations
 
+import datetime
 import io
+import json
 import os
+from pathlib import Path
 import re
 import sys
 import time
@@ -36,6 +39,7 @@ HELP = ("Кинь ссылку (Instagram, YouTube, Shorts, TikTok и др.). М
         "• «скачай + текст» (или «всё») → и видео, и текст\n"
         "• «звук» / «голос» / «музыка» → только звук (mp3) в папку\n"
         "• «звук + текст» → звук и текст\n\n"
+        "Чтобы дописать комментарий к уже сохранённому видео — ответь (Reply) на сообщение бота о нём.\n\n"
         "Пример: https://www.instagram.com/reel/XXX/ скачай + текст, хук классный")
 
 
@@ -153,7 +157,56 @@ def save_to_notion(res: Result, comment: str = "", mode: str = "text",
         requests.patch(f"https://api.notion.com/v1/blocks/{page['id']}/children",
                        headers=_notion_headers(), json={"children": rest[:100]}, timeout=30)
         rest = rest[100:]
-    return page.get("url")
+    return page
+
+
+# ---------- комментарии к сохранённым записям ----------
+
+LINKS_FILE = Path(__file__).resolve().parent / "links.json"
+
+
+def _load_links() -> dict:
+    try:
+        return json.loads(LINKS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(message_ids, page_id: str, title: str):
+    """Запоминает: сообщение в Telegram → запись в Notion (чтобы потом дописывать комментарии)."""
+    links = _load_links()
+    for mid in message_ids:
+        if mid:
+            links[str(mid)] = {"page": page_id, "title": title[:120]}
+    if len(links) > 3000:  # храним последние 3000
+        links = dict(list(links.items())[-3000:])
+    LINKS_FILE.write_text(json.dumps(links, ensure_ascii=False), encoding="utf-8")
+
+
+def add_comment(page_id: str, text: str):
+    """Дописывает комментарий в поле «Мой комментарий» и строкой в тело страницы."""
+    stamp = datetime.date.today().strftime("%d.%m.%Y")
+    r = requests.get(f"https://api.notion.com/v1/pages/{page_id}", headers=_notion_headers(), timeout=30)
+    r.raise_for_status()
+    props = r.json()["properties"]
+    name = next((n for n, p in props.items() if p["type"] == "rich_text" and "коммент" in n.lower()), None)
+    if name:
+        old = "".join(t.get("plain_text", "") for t in props[name]["rich_text"])
+        new = (old + "\n" if old else "") + f"{stamp}: {text}"
+        r = requests.patch(f"https://api.notion.com/v1/pages/{page_id}", headers=_notion_headers(),
+                           json={"properties": {name: {"rich_text": [{"text": {"content": new[-1990:]}}]}}},
+                           timeout=30)
+        r.raise_for_status()
+    r = requests.patch(f"https://api.notion.com/v1/blocks/{page_id}/children", headers=_notion_headers(),
+                       json={"children": [{"object": "block", "type": "callout", "callout": {
+                           "icon": {"emoji": "💬"},
+                           "rich_text": [{"text": {"content": f"{stamp}: {text[:1900]}"}}]}}]},
+                       timeout=30)
+    r.raise_for_status()
+
+
+def _sent_id(resp) -> int | None:
+    return (resp or {}).get("result", {}).get("message_id") if isinstance(resp, dict) else None
 
 
 # ---------- обработка ----------
@@ -173,6 +226,20 @@ def handle(msg: dict):
     urls = [u.rstrip(").,") for u in URL_RE.findall(text)]
     comment = re.sub(r"\s+", " ", URL_RE.sub(" ", text)).strip()
     if not urls:
+        replied = msg.get("reply_to_message") or {}
+        link = _load_links().get(str(replied.get("message_id")))
+        if link and comment:
+            try:
+                add_comment(link["page"], comment)
+                send(chat_id, f"📝 Комментарий добавлен в Notion к «{link['title']}»", msg["message_id"])
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                send(chat_id, f"❌ Не получилось добавить комментарий: {str(e)[:300]}", msg["message_id"])
+            return
+        if replied:
+            send(chat_id, "Не нашёл запись для этого сообщения в Notion. Комментарии можно дописывать "
+                          "к сообщениям бота, отправленным после обновления.", msg["message_id"])
+            return
         send(chat_id, HELP)
         return
     mode = detect_mode(comment)
@@ -190,9 +257,10 @@ def handle(msg: dict):
                 video_path = download_audio(url)
             with_text = mode in ("text", "both", "audio_text")
             res = extract(url) if with_text else fetch_meta(url)
-            notion_url = None
+            notion_url, page = None, None
             try:
-                notion_url = save_to_notion(res, comment, mode, video_path)
+                page = save_to_notion(res, comment, mode, video_path)
+                notion_url = page.get("url") if page else None
             except Exception as e:  # noqa: BLE001
                 print("Notion:", e, file=sys.stderr)
             head = f"{prefix}🎬 {res.title}\n👤 {res.author or '—'}"
@@ -207,14 +275,18 @@ def handle(msg: dict):
             if notion_url:
                 head += "\n📒 Сохранено в Notion"
             if not with_text:
-                send(chat_id, head, msg["message_id"])
+                sent = send(chat_id, head, msg["message_id"])
+                if page:
+                    remember([_sent_id(sent), msg["message_id"] if len(urls) == 1 else None], page["id"], res.title)
                 continue
             body = res.text or "(речи в видео не найдено)"
             if len(head) + len(body) + 2 <= MSG_LIMIT:
-                send(chat_id, f"{head}\n\n{body}", msg["message_id"])
+                sent = send(chat_id, f"{head}\n\n{body}", msg["message_id"])
             else:
                 full = f"{res.title}\n{url}\n\n{body}\n\n--- Подпись ---\n{res.caption}"
-                send_file(chat_id, f"{res.title[:40]}.txt", full, head, msg["message_id"])
+                sent = send_file(chat_id, f"{res.title[:40]}.txt", full, head, msg["message_id"])
+            if page:
+                remember([_sent_id(sent), msg["message_id"] if len(urls) == 1 else None], page["id"], res.title)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             err = str(e)
